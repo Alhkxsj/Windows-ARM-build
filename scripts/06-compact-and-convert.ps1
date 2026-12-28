@@ -9,16 +9,16 @@ $usedBefore   = Get-DriveUsedGB $winDrive
 
 Write-Host ("Starting Step 6: {0}:\ used = {1:N2} GB | VHDX on C: = {2:N2} GB | C: free = {3:N2} GB" -f $winDrive, $usedBefore, ((Get-Item $vhdxPath).Length / 1GB), (Get-DriveFreeGB 'C'))
 
-# 1) Consolidate free space so live files pack to the front of the volume
-Write-Host "Consolidating free space on ${winDrive}: (defrag /D /X)..."
-& defrag.exe "${winDrive}:" /D /X /U
+# 1) Consolidate free space towards end of volume (/X) so live files pack to the front
+Write-Host "Consolidating free space on ${winDrive}: (defrag /X /H)..."
+& defrag.exe "${winDrive}:" /X /H
 if ($LASTEXITCODE -ne 0) {
-  Write-Warning "defrag /D /X returned code $LASTEXITCODE (non-fatal); continuing."
+  Write-Warning "defrag /X /H returned code $LASTEXITCODE (non-fatal); continuing."
 }
 
-# 2) Retrim freed 32 MB VHDX slabs before shrinking
-Write-Host "Running Optimize-Volume -ReTrim on ${winDrive}:..."
-Optimize-Volume -DriveLetter $winDrive -ReTrim -Verbose -ErrorAction SilentlyContinue
+# 2) Consolidate thin-provisioned VHDX slabs and Retrim freed 32 MB slabs before shrinking
+Write-Host "Running Optimize-Volume -SlabConsolidate -ReTrim on ${winDrive}:..."
+Optimize-Volume -DriveLetter $winDrive -SlabConsolidate -ReTrim -Verbose -ErrorAction SilentlyContinue
 
 # 3) Temporarily shrink Windows partition to SizeMin + 128 MB so zero-fill ONLY touches
 #    the tiny remaining free space inside allocated slabs (never bloating C: to 32 GB!)
@@ -42,10 +42,10 @@ try {
 
 # 4) Single-pass zero-fill all remaining free clusters inside the (shrunk) Windows partition
 #    This wipes 100% of deleted high-entropy WOF ghost bytes so compact vdisk & qemu-img skip them!
-$winFreeBytes = (Get-PSDrive -Name $winDrive).Free
-$cFreeBytes   = (Get-PSDrive -Name 'C').Free
-$maxSafeZero  = [int64][Math]::Max(0, $cFreeBytes - 4GB)
-$zeroTarget   = [int64][Math]::Min([int64][Math]::Max(0, $winFreeBytes - 16MB), $maxSafeZero)
+[int64]$winFreeBytes = (Get-PSDrive -Name $winDrive).Free
+[int64]$cFreeBytes   = (Get-PSDrive -Name 'C').Free
+[int64]$maxSafeZero  = [Math]::Max([int64]0, [int64]($cFreeBytes - 4GB))
+[int64]$zeroTarget   = [Math]::Min([Math]::Max([int64]0, [int64]($winFreeBytes - 16MB)), $maxSafeZero)
 
 Write-Host ("Zero-filling remaining free space on {0}: (free = {1:N2} GB, safe budget = {2:N2} GB, writing = {3:N2} GB)..." -f $winDrive, ($winFreeBytes / 1GB), ($maxSafeZero / 1GB), ($zeroTarget / 1GB))
 
@@ -58,7 +58,7 @@ if ($zeroTarget -gt 4MB) {
   try {
     $fs = [System.IO.File]::Open($zeroFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
     while ($written -lt $zeroTarget) {
-      $chunk = [int][Math]::Min($bufSize, $zeroTarget - $written)
+      $chunk = [int][Math]::Min([int64]$bufSize, [int64]($zeroTarget - $written))
       try {
         $fs.Write($buf, 0, $chunk)
         $written += $chunk

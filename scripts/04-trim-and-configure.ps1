@@ -396,33 +396,45 @@ if ($stripMode -eq "ultra-core") {
 $usedAfterTrim = Get-DriveUsedGB $winDrive
 Write-Host ("After file/component trim {0} used = {1:N2} GB (saved {2:N2} GB vs post-apply)" -f $winRoot, $usedAfterTrim, ($usedStart - $usedAfterTrim))
 
-# 7) Upgrade WOF CompactOS compression from XPRESS4K -> LZX on non-boot-critical trees (~0.8-1.5 GB extra savings!)
+# 7) Upgrade WOF CompactOS compression from XPRESS4K -> LZX on non-boot-critical trees (~0.9 GB extra savings!)
 Write-Host "`n--- 4.7 Upgrading WOF CompactOS to LZX (Boot-Safe) ---"
-$lzxDirs = @(
-  "${winRoot}Windows\WinSxS",
-  "${winRoot}Windows\SysWOW64",
-  "${winRoot}Windows\SysArm32",
+# Compress WinSxS first (covers hardlinked System32/SysWOW64 payloads without racing)
+if (Test-Path -LiteralPath "${winRoot}Windows\WinSxS") {
+  $sum = (& compact.exe /c /s:"${winRoot}Windows\WinSxS" /a /i /f /exe:lzx /q 2>&1) | Select-Object -Last 3 | Out-String
+  Write-Host ("  LZX {0} -> {1}" -f "${winRoot}Windows\WinSxS", ($sum.Trim() -replace '\s+', ' '))
+}
+
+# Compress disjoint subtrees in parallel across runner vCPUs
+$parallelLzxDirs = @(
   "${winRoot}Windows\SystemApps",
+  "${winRoot}Windows\Microsoft.NET",
+  "${winRoot}Windows\Fonts",
+  "${winRoot}Windows\SystemResources",
+  "${winRoot}Windows\InputMethod",
+  "${winRoot}Windows\IME",
+  "${winRoot}Windows\assembly",
   "${winRoot}Windows\System32\DriverStore",
   "${winRoot}Windows\System32\wbem",
   "${winRoot}Windows\System32\WindowsPowerShell",
   "${winRoot}Windows\System32\downlevel",
   "${winRoot}Windows\System32\oobe",
   "${winRoot}Windows\System32\catroot",
-  "${winRoot}Windows\Fonts",
-  "${winRoot}Windows\IME",
-  "${winRoot}Windows\Microsoft.NET",
-  "${winRoot}Windows\assembly",
   "${winRoot}Program Files",
   "${winRoot}Program Files (x86)",
   "${winRoot}ProgramData"
 ) | Where-Object { Test-Path -LiteralPath $_ }
 
-foreach ($d in $lzxDirs) {
+$parallelLzxDirs | ForEach-Object -Parallel {
+  $d = $_
   $summary = (& compact.exe /c /s:"$d" /a /i /f /exe:lzx /q 2>&1) | Select-Object -Last 3 | Out-String
   Write-Host ("  LZX {0} -> {1}" -f $d, ($summary.Trim() -replace '\s+', ' '))
+} -ThrottleLimit 4
+
+# Compress remaining SysWOW64 / System32 files not already LZX-compressed via WinSxS hardlinks
+if (Test-Path -LiteralPath "${winRoot}Windows\SysWOW64") {
+  $swSum = (& compact.exe /c /s:"${winRoot}Windows\SysWOW64" /a /i /f /exe:lzx /q 2>&1) | Select-Object -Last 3 | Out-String
+  Write-Host ("  LZX {0} -> {1}" -f "${winRoot}Windows\SysWOW64", ($swSum.Trim() -replace '\s+', ' '))
 }
-# Also LZX-compress non-boot DLLs/EXEs directly in System32 (top-level only, no /s), then explicitly uncompress boot-critical files
 $s32Sum = (& compact.exe /c /a /i /f /exe:lzx /q "${winRoot}Windows\System32\*.dll" "${winRoot}Windows\System32\*.exe" 2>&1) | Select-Object -Last 3 | Out-String
 Write-Host ("  LZX System32 top-level -> {0}" -f ($s32Sum.Trim() -replace '\s+', ' '))
 
