@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       image_index:
-        description: "提取的 WIM/ESD 镜像索引（IoT LTSC 单版本填 1）"
+        description: "提取的 WIM/ESD 镜像索引（IoT LTSC 单版本填 1；26H2 多版本中 1=家庭版、6=专业版）"
         required: false
         default: "1"
         type: string
@@ -80,7 +80,7 @@ jobs:
           $freeC = (Get-PSDrive C).Free / 1GB
           Write-Host ("Initial C: free = {0:N2} GB" -f $freeC)
           if ($freeC -lt 40) {
-            Write-Host "Freeing unused SDK caches on C:..."
+            Write-Host "Freeing unused SDK caches on C: (fast rd /s /q)..."
             $targets = @(
               "C:\Android",
               "C:\ProgramData\Chocolatey\lib",
@@ -94,7 +94,8 @@ jobs:
             )
             foreach ($t in $targets) {
               if (Test-Path $t) {
-                Remove-Item -Path $t -Recurse -Force -ErrorAction SilentlyContinue
+                Write-Host "Removing $t..."
+                cmd /c rd /s /q "$t" 2>$null
               }
             }
           }
@@ -160,6 +161,9 @@ jobs:
           $esdPath = "${driveLetter}:\sources\install.esd"
           $srcImage = if (Test-Path $wimPath) { $wimPath } elseif (Test-Path $esdPath) { $esdPath } else { throw "No install.wim or install.esd found in ISO." }
 
+          Write-Host "Available image indexes in ${srcImage}:"
+          & "$env:DISM_EXE" /Get-WimInfo /WimFile:"$srcImage"
+
           # 创建可扩展 VHDX（GPT: 200MB EFI + 16MB MSR + NTFS Windows）
           $diskSizeMB = [int]$env:DISK_SIZE_GB * 1024
           $vhdxPath = "C:\work\win11-arm64.vhdx"
@@ -181,9 +185,20 @@ jobs:
           diskpart /s "C:\work\diskpart_create.txt"
           if ($LASTEXITCODE -ne 0) { throw "diskpart failed to create/partition VHDX." }
 
-          Write-Host "Applying image index $env:IMAGE_INDEX directly to W:\ with /Compact (WOF LZX)..."
-          & "$env:DISM_EXE" /Apply-Image /ImageFile:"$srcImage" /Index:$env:IMAGE_INDEX /ApplyDir:W:\ /Compact
-          if ($LASTEXITCODE -ne 0) { throw "DISM /Apply-Image failed with exit code $LASTEXITCODE" }
+          # Windows Server 上新挂载的 VHDX 默认不附加 Wof 过滤驱动，必须手动 attach 才能启用 /Compact
+          Write-Host "Loading and attaching Wof minifilter driver to W:..."
+          fltmc load Wof 2>$null | Out-Null
+          fltmc attach Wof W:
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Applying image index $env:IMAGE_INDEX directly to W:\ with /Compact (WOF LZX)..."
+            & "$env:DISM_EXE" /Apply-Image /ImageFile:"$srcImage" /Index:$env:IMAGE_INDEX /ApplyDir:W:\ /Compact
+          }
+
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Compact Apply-Image unavailable (code $LASTEXITCODE); retrying standard Apply-Image..."
+            & "$env:DISM_EXE" /Apply-Image /ImageFile:"$srcImage" /Index:$env:IMAGE_INDEX /ApplyDir:W:\
+            if ($LASTEXITCODE -ne 0) { throw "DISM /Apply-Image failed with exit code $LASTEXITCODE" }
+          }
 
           Dismount-DiskImage -ImagePath "C:\work\source.iso"
           Remove-Item "C:\work\source.iso" -Force
@@ -231,7 +246,10 @@ jobs:
             if (Test-Path $TargetPath) {
               takeown /f "$TargetPath" /r /d y | Out-Null
               icacls "$TargetPath" /grant "*S-1-5-32-544:(F)" /t /c /q | Out-Null
-              Remove-Item -Path "$TargetPath" -Recurse -Force -ErrorAction SilentlyContinue
+              cmd /c rd /s /q "$TargetPath" 2>$null
+              if (Test-Path $TargetPath) {
+                Remove-Item -Path "$TargetPath" -Recurse -Force -ErrorAction SilentlyContinue
+              }
             }
           }
 
@@ -413,6 +431,7 @@ jobs:
                   Move-Item -Path $_.FullName -Destination "$winsxs" -Force -ErrorAction SilentlyContinue
                 }
               }
+              cmd /c rd /s /q "$winsxsEdit" 2>$null
               Remove-Item -Path "$winsxsEdit" -Recurse -Force -ErrorAction SilentlyContinue
             }
           }
@@ -494,7 +513,7 @@ jobs:
           }
 
           $usedGB = ((Get-PSDrive W).Used) / 1GB
-          Write-Host ("Final W:\ used disk space (CompactOS): {0:N2} GB" -f $usedGB)
+          Write-Host ("Final W:\ used disk space: {0:N2} GB" -f $usedGB)
 
       - name: 7. 回收空闲块、卸载 VHDX 并转换为目标虚拟磁盘格式
         shell: pwsh
