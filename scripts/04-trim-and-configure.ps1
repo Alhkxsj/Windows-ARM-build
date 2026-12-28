@@ -36,6 +36,7 @@ $bloatPatterns = @(
   "Microsoft.Getstarted*",
   "Microsoft.MicrosoftOfficeHub*",
   "Microsoft.MicrosoftSolitaireCollection*",
+  "Microsoft.MicrosoftStickyNotes*",
   "Microsoft.MixedReality*",
   "Microsoft.Office*",
   "Microsoft.OneDriveSync*",
@@ -61,7 +62,8 @@ $bloatPatterns = @(
   "MicrosoftCorporationII.QuickAssist*",
   "MicrosoftTeams*",
   "MSTeams*",
-  "MicrosoftWindows.Client.WebExperience*"
+  "MicrosoftWindows.Client.WebExperience*",
+  "MicrosoftWindows.CrossDevice*"
 )
 if ($stripMode -eq "ultra-core") {
   $bloatPatterns += @(
@@ -70,7 +72,8 @@ if ($stripMode -eq "ultra-core") {
     "Microsoft.WindowsCamera*",
     "Microsoft.Windows.Photos*",
     "Microsoft.Paint*",
-    "Microsoft.ScreenSketch*"
+    "Microsoft.ScreenSketch*",
+    "Microsoft.SecHealthUI*"
   )
 }
 
@@ -284,8 +287,7 @@ if ($stripMode -eq "core" -or $stripMode -eq "ultra-core") {
     "${winRoot}Windows\Web\Wallpaper\ThemeC",
     "${winRoot}Windows\Web\Wallpaper\ThemeD",
     "${winRoot}Windows\System32\migwiz",
-    "${winRoot}Windows\System32\Migration",
-    "${winRoot}Windows\WinSxS\Backup"
+    "${winRoot}Windows\System32\Migration"
   )
   # Remove unused East Asian IME dictionaries while keeping the OS locale's IME
   if ($locale -notlike "zh-CN*") { $coreTargets += "${winRoot}Windows\IME\IMESC" }
@@ -294,8 +296,8 @@ if ($stripMode -eq "core" -or $stripMode -eq "ultra-core") {
   if ($locale -notlike "ko-*") { $coreTargets += "${winRoot}Windows\IME\IMEKR" }
 
   foreach ($p in $coreTargets) { Force-RemoveTree $p }
-  # Recreate empty WinSxS\Backup so servicing never hits missing dir
-  New-Item -ItemType Directory -Force -Path "${winRoot}Windows\WinSxS\Backup" | Out-Null
+  # Clear contents of WinSxS\Backup without deleting the folder itself (WinSxS root is TrustedInstaller-owned)
+  Clear-DirectoryContents "${winRoot}Windows\WinSxS\Backup"
 }
 
 if ($stripMode -eq "ultra-core") {
@@ -344,6 +346,10 @@ if ($stripMode -eq "ultra-core") {
   # - Deletes ONLY unreferenced (HardLinkCount == 1) dead backup payloads outside the keep list
   $winsxsDir = "${winRoot}Windows\WinSxS"
   if (Test-Path $winsxsDir) {
+    # Non-recursive ownership on WinSxS root (~0.01s) so emptied child directories can be removed cleanly
+    & takeown.exe /f "$winsxsDir" 2>$null | Out-Null
+    & icacls.exe "$winsxsDir" /grant "*S-1-5-32-544:(F)" /q 2>$null | Out-Null
+
     Ensure-Win32DiskHelpers
     $keepDirRegex = '^(Catalogs|FileMaps|Fusion|Manifests|Temp|Backup)$|servicingstack|common-controls|c\.\.-controls|gdiplus|isolationautomation|systemcompatible|microsoft\.vc|microsoft\.crt|policy\.|netfx|mscorlib|clr|windows\.storage'
 

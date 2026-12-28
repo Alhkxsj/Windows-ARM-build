@@ -32,13 +32,15 @@ if ($cachedInfs.Count -gt 0) {
       $src = Join-Path $_.FullName "w11\ARM64"
       if (Test-Path -LiteralPath $src) {
         $dst = Join-Path $virtioArmDir $_.Name
-        Copy-Item -Path $src -Destination $dst -Recurse -Force
+        New-Item -ItemType Directory -Force -Path $dst | Out-Null
+        # Copy driver runtime files only (exclude huge *.pdb debug symbols)
+        Get-ChildItem -Path $src -Force | Where-Object { $_.Extension -ine ".pdb" } | Copy-Item -Destination $dst -Recurse -Force
         $extracted++
       }
     }
     if ($extracted -eq 0) { throw "No w11\ARM64 driver folders found in virtio-win.iso!" }
     $sizeMB = ((Get-ChildItem -Path $virtioArmDir -File -Recurse | Measure-Object Length -Sum).Sum) / 1MB
-    Write-Host ("Extracted {0} ARM64 driver packages ({1:N2} MB total, vs 837 MB full ISO)" -f $extracted, $sizeMB)
+    Write-Host ("Extracted {0} ARM64 driver packages without PDBs ({1:N2} MB total, vs 837 MB full ISO)" -f $extracted, $sizeMB)
   } finally {
     if ($vMounted) {
       Dismount-DiskImage -ImagePath $virtioIso -ErrorAction SilentlyContinue | Out-Null

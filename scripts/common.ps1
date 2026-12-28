@@ -59,6 +59,8 @@ function Force-RemoveTree {
 function Clear-DirectoryContents {
   param([string]$DirPath)
   if (-not (Test-Path -LiteralPath $DirPath -PathType Container)) { return }
+  & takeown.exe /f "$DirPath" 2>$null | Out-Null
+  & icacls.exe "$DirPath" /grant "*S-1-5-32-544:(F)" /q 2>$null | Out-Null
   Get-ChildItem -LiteralPath $DirPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
     Force-RemoveTree $_.FullName
   }
