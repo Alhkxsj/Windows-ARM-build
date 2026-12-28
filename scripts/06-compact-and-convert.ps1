@@ -74,25 +74,32 @@ if ($zeroTarget -gt 4MB) {
   Write-Host ("Zero-fill completed: wiped {0:N2} GB of deleted ghost sectors and removed temp file." -f ($written / 1GB))
 }
 
-# 5) Extend Windows partition to full virtual disk capacity (upper region stays 100% sparse unallocated!)
-try {
-  $suppAfter = Get-PartitionSupportedSize -DriveLetter $winDrive
-  $partNow   = Get-Partition -DriveLetter $winDrive
-  if ($suppAfter.SizeMax -gt ($partNow.Size + 64MB)) {
-    Write-Host ("Extending {0}: to full virtual disk capacity ({1:N2} GB)..." -f $winDrive, ($suppAfter.SizeMax / 1GB))
-    Resize-Partition -DriveLetter $winDrive -Size $suppAfter.SizeMax
-    Start-Sleep -Seconds 2
-  }
-} catch {
-  Write-Warning "Resize-Partition extend failed ($_), falling back to diskpart extend..."
-  $dpExtend = @"
+# 5) Extend Windows partition AND NTFS filesystem synchronously via diskpart to full virtual disk capacity
+#    (upper region was never written to, so it stays 100% sparse unallocated in VHDX/QCOW2!)
+Write-Host "Extending ${winDrive}: partition and NTFS filesystem to full virtual disk capacity..."
+$dpExtend = @"
 select volume $winDrive
 extend
+extend filesystem
 exit
 "@
-  Set-Content -Path "C:\work\diskpart_extend.txt" -Value $dpExtend -Encoding ASCII
-  & diskpart.exe /s "C:\work\diskpart_extend.txt"
-  if ($LASTEXITCODE -ne 0) { throw "Failed to extend ${winDrive}: via diskpart (code $LASTEXITCODE)." }
+Set-Content -Path "C:\work\diskpart_extend.txt" -Value $dpExtend -Encoding ASCII
+& diskpart.exe /s "C:\work\diskpart_extend.txt"
+if ($LASTEXITCODE -ne 0) {
+  throw "diskpart extend failed for ${winDrive}: (code $LASTEXITCODE)."
+}
+Update-HostStorageCache -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 2
+
+# Strictly verify BOTH GPT partition size and live NTFS filesystem size reached target disk_size_gb!
+$finalPartGB = (Get-Partition -DriveLetter $winDrive).Size / 1GB
+$psDriveW    = Get-PSDrive -Name $winDrive
+$finalNtfsGB = ($psDriveW.Used + $psDriveW.Free) / 1GB
+$expectedMinGB = [double]$env:DISK_SIZE_GB - 1.5
+Write-Host ("Verified {0}: GPT partition = {1:N2} GB | live NTFS volume = {2:N2} GB (used {3:N2} GB, free {4:N2} GB)" -f $winDrive, $finalPartGB, $finalNtfsGB, ($psDriveW.Used / 1GB), ($psDriveW.Free / 1GB))
+& fsutil.exe volume diskfree "${winDrive}:"
+if ($finalPartGB -lt $expectedMinGB -or $finalNtfsGB -lt $expectedMinGB) {
+  throw ("Volume extend verification failed! Expected >= {0:N2} GB, got partition={1:N2} GB / NTFS={2:N2} GB." -f $expectedMinGB, $finalPartGB, $finalNtfsGB)
 }
 
 # 6) Final ReTrim on the full volume

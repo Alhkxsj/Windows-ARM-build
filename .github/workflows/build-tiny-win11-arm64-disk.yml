@@ -181,6 +181,7 @@ jobs:
         shell: pwsh
         env:
           OUTPUT_FORMAT: ${{ inputs.output_format }}
+          DISK_SIZE_GB: ${{ inputs.disk_size_gb }}
         run: ./scripts/06-compact-and-convert.ps1
 
       - name: 8. 发布产物（GitHub Release / Google Drive）
