@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       iso_url:
-        description: "官方 Windows 11 ARM64 ISO 直链（支持 IoT LTSC 2024 或 26H2 多版本）"
+        description: "官方 Windows 11 ARM64 ISO 直链（若已命中 ISO 缓存，可随便填占位符跳过下载）"
         required: true
         type: string
       image_index:
@@ -13,12 +13,12 @@ on:
         default: "auto"
         type: string
       disk_size_gb:
-        description: "虚拟磁盘逻辑容量（GB，默认 32GB 防止灌装爆盘，实际压缩输出仅约 2-3 GB）"
+        description: "虚拟磁盘逻辑容量（GB，默认 32GB 防止灌装爆盘，动态稀疏盘不增加成品体积）"
         required: false
         default: "32"
         type: string
       strip_mode:
-        description: "精简模式：standard（保更新）、core（去 WinRE/禁更新与 Defender）、ultra-core（极限精简：含 WinSxS 白名单裁剪/去 Edge/物理驱动/日韩 IME）"
+        description: "精简模式：standard（保更新）、core（去 WinRE/禁更新与 Defender）、ultra-core（极限精简）"
         required: false
         default: "ultra-core"
         type: choice
@@ -27,7 +27,7 @@ on:
           - core
           - standard
       output_format:
-        description: "输出磁盘格式：qcow2（免解压直接挂载，兼容性最好）、raw.zst（解压后 raw 运行 I/O 最快）、both"
+        description: "输出磁盘格式：qcow2（免解压直接挂载）、raw.zst（解压后 raw 运行更快且压缩包更小）、both"
         required: false
         default: "qcow2"
         type: choice
@@ -35,13 +35,23 @@ on:
           - qcow2
           - raw.zst
           - both
+      cache_iso:
+        description: "启用 GitHub Actions 缓存（缓存源 ISO / VirtIO / qemu-img，7 天内重跑免重复下载；换新 ISO 时请改下面的缓存名）"
+        required: false
+        default: true
+        type: boolean
+      iso_cache_key:
+        description: "源 ISO 缓存标识名（换不同版本 ISO 时改个名字即可刷新缓存，例如 win11-ltsc-2024）"
+        required: false
+        default: "win11-arm64-iso-v1"
+        type: string
       inject_virtio:
-        description: "自动下载并离线注入官方 virtio-win ARM64 驱动（viostor/vioscsi/NetKVM/viogpudo 等）"
+        description: "自动下载并离线注入官方 virtio-win ARM64 驱动"
         required: false
         default: true
         type: boolean
       enable_debug_bcd:
-        description: "直接为目标盘 EFI BCD 启用 /debug on（彻底解决首次开机空窗，适配 GZVM 方案一）"
+        description: "直接为目标盘 EFI BCD 启用 /debug on（适配 GZVM 方案一）"
         required: false
         default: true
         type: boolean
@@ -51,7 +61,7 @@ on:
         default: true
         type: boolean
       upload_target:
-        description: "产物上传目标（release 超 1.9GB 自动无损分卷；gdrive 需配置 RCLONE_CONFIG）"
+        description: "产物上传目标（release 超 1.9GB 自动分卷；gdrive 需配置 RCLONE_CONFIG）"
         required: false
         default: "release"
         type: choice
@@ -101,14 +111,30 @@ jobs:
           }
           $freeC2 = (Get-PSDrive C).Free / 1GB
           Write-Host ("After cleanup C: free = {0:N2} GB" -f $freeC2)
-          New-Item -ItemType Directory -Force -Path "C:\work", "C:\work\out" | Out-Null
+          New-Item -ItemType Directory -Force -Path "C:\work", "C:\work\cache", "C:\work\out" | Out-Null
 
-      - name: 2. 准备工具链（DISM 26100+、qemu-img、zstd）
+      - name: 2a. 恢复工具与 VirtIO 缓存
+        id: cache-tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\Program Files\qemu
+            C:\work\cache\virtio-win.iso
+          key: win-arm64-tools-virtio-v1
+
+      - name: 2b. 恢复源 ISO 缓存（仅 qcow2 模式且开启 cache_iso 时启用，防止 raw 爆盘）
+        if: ${{ inputs.cache_iso && inputs.output_format == 'qcow2' }}
+        id: cache-iso
+        uses: actions/cache@v4
+        with:
+          path: C:\work\cache\source.iso
+          key: ${{ inputs.iso_cache_key }}
+
+      - name: 2c. 准备工具链（DISM 26100+、qemu-img、zstd）
         shell: pwsh
         env:
           OUTPUT_FORMAT: ${{ inputs.output_format }}
         run: |
-          # 检查系统自带 DISM 版本，若低于 26100 则安装 ADK 26100 Deployment Tools
           $sysDism = "C:\Windows\System32\dism.exe"
           $sysBuild = (Get-Item $sysDism).VersionInfo.FileBuildPart
           Write-Host "System DISM build: $sysBuild"
@@ -125,9 +151,13 @@ jobs:
           Write-Host "Using DISM: $dismExe"
           "DISM_EXE=$dismExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-          # 安装 qemu（获取 qemu-img.exe）
-          choco install qemu -y --no-progress
+          # 若缓存未命中则安装 qemu（获取 qemu-img.exe）
           $qemuImg = "C:\Program Files\qemu\qemu-img.exe"
+          if (-not (Test-Path $qemuImg)) {
+            choco install qemu -y --no-progress
+          } else {
+            Write-Host "Cache hit: using cached qemu-img.exe"
+          }
           if (-not (Test-Path $qemuImg)) {
             $cmd = Get-Command qemu-img.exe -ErrorAction SilentlyContinue
             if ($cmd) { $qemuImg = $cmd.Source } else { throw "qemu-img.exe not found after install." }
@@ -145,13 +175,20 @@ jobs:
           ISO_URL: ${{ inputs.iso_url }}
           IMAGE_INDEX: ${{ inputs.image_index }}
           DISK_SIZE_GB: ${{ inputs.disk_size_gb }}
+          CACHE_ISO: ${{ inputs.cache_iso }}
+          OUTPUT_FORMAT: ${{ inputs.output_format }}
         run: |
-          Write-Host "Downloading official Windows 11 ARM64 ISO..."
-          curl.exe -L --fail --retry 3 -o C:\work\source.iso "$env:ISO_URL"
-          $isoSizeGB = (Get-Item C:\work\source.iso).Length / 1GB
-          Write-Host ("Downloaded ISO size: {0:N2} GB" -f $isoSizeGB)
+          $isoFile = "C:\work\cache\source.iso"
+          if (Test-Path $isoFile) {
+            Write-Host "Cache hit: reusing cached source ISO at $isoFile"
+          } else {
+            Write-Host "Downloading official Windows 11 ARM64 ISO..."
+            curl.exe -L --fail --retry 3 -o "$isoFile" "$env:ISO_URL"
+          }
+          $isoSizeGB = (Get-Item "$isoFile").Length / 1GB
+          Write-Host ("Source ISO size: {0:N2} GB" -f $isoSizeGB)
 
-          $mountResult = Mount-DiskImage -ImagePath "C:\work\source.iso" -PassThru
+          $mountResult = Mount-DiskImage -ImagePath "$isoFile" -PassThru
           Start-Sleep -Seconds 2
           $driveLetter = ($mountResult | Get-Volume | Select-Object -First 1).DriveLetter
           if (-not $driveLetter) { throw "Failed to get drive letter for mounted source ISO." }
@@ -161,7 +198,7 @@ jobs:
           $esdPath = "${driveLetter}:\sources\install.esd"
           $srcImage = if (Test-Path $wimPath) { $wimPath } elseif (Test-Path $esdPath) { $esdPath } else { throw "No install.wim or install.esd found in ISO." }
 
-          # 自动识别并校验镜像索引，彻底避免 Index 越界报 Error 87
+          # 自动识别并校验镜像索引
           $images = @(Get-WindowsImage -ImagePath "$srcImage")
           Write-Host "Available editions in ${srcImage}:"
           foreach ($img in $images) {
@@ -221,7 +258,6 @@ jobs:
           diskpart /s "C:\work\diskpart_create.txt"
           if ($LASTEXITCODE -ne 0) { throw "diskpart failed to create/partition VHDX." }
 
-          # Windows Server 上新挂载的 VHDX 默认不附加 Wof 过滤驱动，必须手动 attach 才能启用 /Compact
           Write-Host "Loading and attaching Wof minifilter driver to W:..."
           fltmc load Wof 2>$null | Out-Null
           fltmc attach Wof W:
@@ -236,17 +272,25 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "DISM /Apply-Image failed with exit code $LASTEXITCODE" }
           }
 
-          Dismount-DiskImage -ImagePath "C:\work\source.iso"
-          Remove-Item "C:\work\source.iso" -Force
+          Dismount-DiskImage -ImagePath "$isoFile"
+          # 未启用 ISO 缓存或需要转 raw 时立即删除源 ISO 腾出 C: 空间
+          if ($env:CACHE_ISO -ne "true" -or $env:OUTPUT_FORMAT -ne "qcow2") {
+            Remove-Item "$isoFile" -Force -ErrorAction SilentlyContinue
+          }
 
-      - name: 4. 离线注入 VirtIO ARM64 驱动（可选）
+      - name: 4. 离线注入 VirtIO ARM64 驱动（可选，自动复用缓存）
         if: ${{ inputs.inject_virtio }}
         shell: pwsh
         run: |
-          Write-Host "Downloading latest stable Fedora virtio-win.iso..."
-          curl.exe -L --fail --retry 3 -o C:\work\virtio-win.iso "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+          $virtioIso = "C:\work\cache\virtio-win.iso"
+          if (Test-Path $virtioIso) {
+            Write-Host "Cache hit: reusing cached virtio-win.iso"
+          } else {
+            Write-Host "Downloading latest stable Fedora virtio-win.iso..."
+            curl.exe -L --fail --retry 3 -o "$virtioIso" "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+          }
 
-          $vMount = Mount-DiskImage -ImagePath "C:\work\virtio-win.iso" -PassThru
+          $vMount = Mount-DiskImage -ImagePath "$virtioIso" -PassThru
           Start-Sleep -Seconds 2
           $vDrive = ($vMount | Get-Volume | Select-Object -First 1).DriveLetter
           if (-not $vDrive) { throw "Failed to mount virtio-win.iso" }
@@ -268,10 +312,9 @@ jobs:
             }
           }
 
-          Dismount-DiskImage -ImagePath "C:\work\virtio-win.iso"
-          Remove-Item "C:\work\virtio-win.iso" -Force
+          Dismount-DiskImage -ImagePath "$virtioIso"
 
-      - name: 5. 离线精简与安卓虚拟机深度优化（W:\）
+      - name: 5. 离线深度精简与安卓虚拟机优化（W:\）
         shell: pwsh
         env:
           STRIP_MODE: ${{ inputs.strip_mode }}
@@ -303,21 +346,31 @@ jobs:
             }
           }
 
-          # 1) 移除常见消费级预装 Appx
+          # 1) 移除常见及 26H2 新增消费级预装 Appx
           $bloatPatterns = @(
             "Clipchamp.Clipchamp",
-            "Microsoft.BingNews",
-            "Microsoft.BingSearch",
-            "Microsoft.BingWeather",
+            "Microsoft.549981C3F5F10*",
+            "Microsoft.Bing*",
+            "Microsoft.Clipchamp*",
+            "Microsoft.Copilot*",
             "Microsoft.GamingApp",
             "Microsoft.GetHelp",
             "Microsoft.Getstarted",
             "Microsoft.MicrosoftOfficeHub",
             "Microsoft.MicrosoftSolitaireCollection",
+            "Microsoft.MixedReality*",
+            "Microsoft.Office*",
+            "Microsoft.OneDriveSync*",
+            "Microsoft.OutlookForWindows*",
             "Microsoft.People",
             "Microsoft.PowerAutomateDesktop",
+            "Microsoft.StartExperiencesApp*",
             "Microsoft.Todos",
+            "Microsoft.WidgetsPlatformRuntime*",
+            "Microsoft.Windows.Ai.Copilot*",
+            "Microsoft.Windows.DevHome*",
             "Microsoft.WindowsAlarms",
+            "Microsoft.WindowsCommunicationsApps*",
             "Microsoft.WindowsFeedbackHub",
             "Microsoft.WindowsMaps",
             "Microsoft.WindowsSoundRecorder",
@@ -328,8 +381,17 @@ jobs:
             "MicrosoftCorporationII.QuickAssist",
             "MicrosoftTeams",
             "MSTeams",
-            "Microsoft.Copilot*"
+            "MicrosoftWindows.Client.WebExperience*"
           )
+          if ($env:STRIP_MODE -eq "ultra-core") {
+            $bloatPatterns += @(
+              "Microsoft.WindowsStore*",
+              "Microsoft.StorePurchaseApp*",
+              "Microsoft.WindowsCamera*",
+              "Microsoft.Windows.Photos*",
+              "Microsoft.Paint*"
+            )
+          }
           try {
             $pkgs = Get-AppxProvisionedPackage -Path "W:\" -ErrorAction Stop
             foreach ($pkg in $pkgs) {
@@ -364,26 +426,20 @@ jobs:
           reg load HKLM\OFFLINE_SOFT "W:\Windows\System32\config\SOFTWARE"
           if ($LASTEXITCODE -ne 0) { throw "Failed to load OFFLINE_SOFT" }
 
-          # 关休眠、锁分页文件 1-2GB、跳过 OOBE 联网、关遥测
           reg add "HKLM\OFFLINE_SYS\ControlSet001\Control\Power" /v HibernateEnabled /t REG_DWORD /d 0 /f | Out-Null
           reg add "HKLM\OFFLINE_SYS\ControlSet001\Control\Session Manager\Memory Management" /v PagingFiles /t REG_MULTI_SZ /d "C:\pagefile.sys 1024 2048" /f | Out-Null
           reg add "HKLM\OFFLINE_SOFT\Microsoft\Windows\CurrentVersion\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f | Out-Null
           reg add "HKLM\OFFLINE_SOFT\Policies\Microsoft\Windows\DataCollection" /v AllowTelemetry /t REG_DWORD /d 0 /f | Out-Null
-
-          # 禁用 24H2/26H2 自动 BitLocker 设备加密 + 禁用 7GB 保留存储
           reg add "HKLM\OFFLINE_SYS\ControlSet001\Control\BitLocker" /v PreventDeviceEncryption /t REG_DWORD /d 1 /f | Out-Null
           reg add "HKLM\OFFLINE_SOFT\Microsoft\Windows\CurrentVersion\ReserveManager" /v ShippedWithReserves /t REG_DWORD /d 0 /f | Out-Null
 
-          # 禁用虚拟机高开销后台服务（仅修改已存在的服务，避免生成空键）
           foreach ($svc in @("SysMain", "WSearch", "DiagTrack", "Spooler", "MapsBroker", "WerSvc", "DoSvc")) {
             Disable-OfflineService $svc
           }
 
           if ($env:STRIP_MODE -eq "core" -or $env:STRIP_MODE -eq "ultra-core") {
             Write-Host "Applying core trim: removing WinRE and disabling Windows Update & Defender services..."
-            $winre = "W:\Windows\System32\Recovery\Winre.wim"
-            if (Test-Path $winre) { Force-RemoveTree $winre }
-
+            Force-RemoveTree "W:\Windows\System32\Recovery\Winre.wim"
             foreach ($svc in @(
               "wuauserv", "UsoSvc", "WaaSMedicSvc",
               "WinDefend", "WdFilter", "WdNisSvc", "WdBoot",
@@ -404,12 +460,12 @@ jobs:
           if ($env:STRIP_MODE -eq "ultra-core") {
             Write-Host "Applying ultra-core trim..."
 
-            # 移除 Edge/WebView2/OneDrive/语音/帮助/多余壁纸/系统迁移/日韩输入法词库
             foreach ($p in @(
               "W:\Program Files (x86)\Microsoft\Edge",
               "W:\Program Files (x86)\Microsoft\EdgeCore",
               "W:\Program Files (x86)\Microsoft\EdgeUpdate",
               "W:\Program Files (x86)\Microsoft\EdgeWebView",
+              "W:\ProgramData\Microsoft\Windows Defender",
               "W:\Windows\System32\OneDriveSetup.exe",
               "W:\Windows\Speech",
               "W:\Windows\Speech_OneCore",
@@ -425,22 +481,25 @@ jobs:
               "W:\Windows\System32\migwiz",
               "W:\Windows\System32\Migration",
               "W:\Windows\IME\IMEJP",
-              "W:\Windows\IME\IMEKR"
+              "W:\Windows\IME\IMEKR",
+              "W:\Windows\SoftwareDistribution\Download",
+              "W:\Windows\Logs",
+              "W:\Windows\Temp"
             )) {
               Force-RemoveTree $p
             }
 
-            # 仅移除虚拟机不需要的物理外设驱动（严格保留 VirtIO/存储/网络/显示/ACPI/USB/HID）
+            # 仅移除虚拟机用不到的物理外设与物理显卡驱动（严格保留 VirtIO/存储/网络/显示/ACPI/USB/HID）
             $drvRepo = "W:\Windows\System32\DriverStore\FileRepository"
             if (Test-Path $drvRepo) {
-              foreach ($pat in @("prn*", "scan*", "wia*", "fax*", "mdm*", "qc*", "qcom*", "adreno*", "wcn*")) {
+              foreach ($pat in @("prn*", "scan*", "wia*", "fax*", "mdm*", "qc*", "qcom*", "adreno*", "wcn*", "nv*", "ati*", "amdkmd*", "iigd*", "igdlh*")) {
                 Get-ChildItem -Path $drvRepo -Directory -Filter $pat -ErrorAction SilentlyContinue | ForEach-Object {
                   Force-RemoveTree $_.FullName
                 }
               }
             }
 
-            # 安全白名单裁剪 WinSxS（必须保留 Manifests、servicingstack 与三架构 VC/控件/GDI+）
+            # 安全白名单裁剪 WinSxS（保留 Manifests、servicingstack 与三架构 VC/控件/GDI+）
             $winsxs = "W:\Windows\WinSxS"
             $winsxsEdit = "W:\Windows\WinSxS_edit"
             if (Test-Path $winsxs) {
@@ -524,7 +583,7 @@ jobs:
             Set-Content -Path "$pantherDir\Unattend.xml" -Value $unattendXml -Encoding UTF8
           }
 
-          # 6) 写入精简版 SetupComplete.cmd（仅关休眠，不在手机端实时跑 compact 卡死）
+          # 6) 写入精简版 SetupComplete.cmd（仅关休眠）
           $scriptsDir = "W:\Windows\Setup\Scripts"
           New-Item -ItemType Directory -Force -Path $scriptsDir | Out-Null
           $setupComplete = @"
@@ -559,28 +618,32 @@ jobs:
           }
 
           $usedGB = ((Get-PSDrive W).Used) / 1GB
-          Write-Host ("Final W:\ used disk space: {0:N2} GB" -f $usedGB)
+          Write-Host ("Final W:\ live used disk space: {0:N2} GB" -f $usedGB)
 
-      - name: 7. 回收空闲块、卸载 VHDX 并转换为目标虚拟磁盘格式
+      - name: 7. TRIM + 压缩回收 VHDX 空闲块并转换为目标虚拟磁盘格式
         shell: pwsh
         env:
           OUTPUT_FORMAT: ${{ inputs.output_format }}
         run: |
-          # TRIM 回收已删文件占用的 VHDX 块，大幅缩小输出镜像体积
+          # 1) 通知 NTFS 回收所有已删文件的簇（零额外 C: 空间占用）
           Optimize-Volume -DriveLetter W -ReTrim -Verbose -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 2
 
-          $dpDetach = @"
+          # 2) 卸载 VHDX -> 只读挂载 -> diskpart compact vdisk 彻底剥离已删/全零扇区 -> 再次卸载
+          $dpCompact = @"
           select vdisk file="C:\work\win11-arm64.vhdx"
+          detach vdisk
+          attach vdisk readonly
+          compact vdisk
           detach vdisk
           exit
           "@
-          Set-Content -Path "C:\work\diskpart_detach.txt" -Value $dpDetach -Encoding ASCII
-          diskpart /s "C:\work\diskpart_detach.txt"
-          if ($LASTEXITCODE -ne 0) { throw "Failed to detach VHDX." }
+          Set-Content -Path "C:\work\diskpart_compact.txt" -Value $dpCompact -Encoding ASCII
+          diskpart /s "C:\work\diskpart_compact.txt"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to compact/detach VHDX." }
 
           $vhdx = "C:\work\win11-arm64.vhdx"
-          Write-Host ("Detached VHDX size: {0:N2} GB" -f ((Get-Item $vhdx).Length / 1GB))
+          Write-Host ("Compacted VHDX size: {0:N2} GB" -f ((Get-Item $vhdx).Length / 1GB))
 
           if ($env:OUTPUT_FORMAT -eq "qcow2" -or $env:OUTPUT_FORMAT -eq "both") {
             $outQcow2 = "C:\work\out\tiny-win11-arm64.qcow2"
