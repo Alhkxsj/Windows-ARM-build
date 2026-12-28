@@ -4,18 +4,18 @@ on:
   workflow_dispatch:
     inputs:
       iso_url:
-        description: "官方 Windows 11 ARM64 ISO 直链（推荐微软评估中心 IoT Enterprise LTSC 2024 ARM64）"
+        description: "官方 Windows 11 ARM64 ISO 直链（支持 IoT LTSC 2024 或 26H2 多版本）"
         required: true
         type: string
       image_index:
-        description: "提取的 WIM/ESD 镜像索引（IoT LTSC 单版本填 1；26H2 多版本中 1=家庭版、6=专业版）"
+        description: "镜像索引：填 auto 自动选专业版（单版本自动选 1），或手动填数字（1/2/3...）"
         required: false
-        default: "1"
+        default: "auto"
         type: string
       disk_size_gb:
-        description: "虚拟磁盘逻辑容量（GB，实际稀疏/压缩体积仅约 1.5-2.5 GB）"
+        description: "虚拟磁盘逻辑容量（GB，默认 32GB 防止灌装爆盘，实际压缩输出仅约 2-3 GB）"
         required: false
-        default: "20"
+        default: "32"
         type: string
       strip_mode:
         description: "精简模式：standard（保更新）、core（去 WinRE/禁更新与 Defender）、ultra-core（极限精简：含 WinSxS 白名单裁剪/去 Edge/物理驱动/日韩 IME）"
@@ -161,8 +161,44 @@ jobs:
           $esdPath = "${driveLetter}:\sources\install.esd"
           $srcImage = if (Test-Path $wimPath) { $wimPath } elseif (Test-Path $esdPath) { $esdPath } else { throw "No install.wim or install.esd found in ISO." }
 
-          Write-Host "Available image indexes in ${srcImage}:"
-          & "$env:DISM_EXE" /Get-WimInfo /WimFile:"$srcImage"
+          # 自动识别并校验镜像索引，彻底避免 Index 越界报 Error 87
+          $images = @(Get-WindowsImage -ImagePath "$srcImage")
+          Write-Host "Available editions in ${srcImage}:"
+          foreach ($img in $images) {
+            Write-Host ("  Index {0}: {1} ({2:N2} GB)" -f $img.ImageIndex, $img.ImageName, ($img.ImageSize / 1GB))
+          }
+
+          $targetIndex = 1
+          $req = ($env:IMAGE_INDEX).Trim()
+          if ($req -eq "" -or $req -ieq "auto" -or $req -ieq "pro") {
+            if ($images.Count -eq 1) {
+              $targetIndex = $images[0].ImageIndex
+            } else {
+              $pro = $images | Where-Object { $_.ImageName -match "(Pro$|专业版$|專業版$)" } | Select-Object -First 1
+              if (-not $pro) {
+                $pro = $images | Where-Object { $_.ImageName -match "(Pro|专业|專業)" -and $_.ImageName -notmatch "(Education|Workstation|教育|工作站)" } | Select-Object -First 1
+              }
+              if ($pro) {
+                $targetIndex = $pro.ImageIndex
+              } else {
+                $targetIndex = ($images | Select-Object -Last 1).ImageIndex
+              }
+            }
+          } elseif ($req -match "^\d+$") {
+            $parsed = [int]$req
+            $matched = $images | Where-Object { $_.ImageIndex -eq $parsed } | Select-Object -First 1
+            if ($matched) {
+              $targetIndex = $parsed
+            } else {
+              $fallback = ($images | Select-Object -Last 1).ImageIndex
+              Write-Warning "Requested index $parsed does not exist (max=$($images.Count)); automatically using index $fallback."
+              $targetIndex = $fallback
+            }
+          } else {
+            throw "Invalid image_index '$req'. Use 'auto' or a valid number."
+          }
+          $chosen = $images | Where-Object { $_.ImageIndex -eq $targetIndex } | Select-Object -First 1
+          Write-Host ("Selected Index {0}: {1}" -f $targetIndex, $chosen.ImageName)
 
           # 创建可扩展 VHDX（GPT: 200MB EFI + 16MB MSR + NTFS Windows）
           $diskSizeMB = [int]$env:DISK_SIZE_GB * 1024
@@ -190,13 +226,13 @@ jobs:
           fltmc load Wof 2>$null | Out-Null
           fltmc attach Wof W:
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "Applying image index $env:IMAGE_INDEX directly to W:\ with /Compact (WOF LZX)..."
-            & "$env:DISM_EXE" /Apply-Image /ImageFile:"$srcImage" /Index:$env:IMAGE_INDEX /ApplyDir:W:\ /Compact
+            Write-Host "Applying image index $targetIndex directly to W:\ with /Compact (WOF LZX)..."
+            & "$env:DISM_EXE" /Apply-Image /ImageFile:"$srcImage" /Index:$targetIndex /ApplyDir:W:\ /Compact
           }
 
           if ($LASTEXITCODE -ne 0) {
             Write-Warning "Compact Apply-Image unavailable (code $LASTEXITCODE); retrying standard Apply-Image..."
-            & "$env:DISM_EXE" /Apply-Image /ImageFile:"$srcImage" /Index:$env:IMAGE_INDEX /ApplyDir:W:\
+            & "$env:DISM_EXE" /Apply-Image /ImageFile:"$srcImage" /Index:$targetIndex /ApplyDir:W:\
             if ($LASTEXITCODE -ne 0) { throw "DISM /Apply-Image failed with exit code $LASTEXITCODE" }
           }
 
@@ -243,13 +279,18 @@ jobs:
         run: |
           function Force-RemoveTree {
             param([string]$TargetPath)
-            if (Test-Path $TargetPath) {
-              takeown /f "$TargetPath" /r /d y | Out-Null
-              icacls "$TargetPath" /grant "*S-1-5-32-544:(F)" /t /c /q | Out-Null
+            if (-not (Test-Path $TargetPath)) { return }
+            if (Test-Path $TargetPath -PathType Container) {
+              takeown /f "$TargetPath" /r /d y 2>$null | Out-Null
+              icacls "$TargetPath" /grant "*S-1-5-32-544:(F)" /t /c /q 2>$null | Out-Null
               cmd /c rd /s /q "$TargetPath" 2>$null
               if (Test-Path $TargetPath) {
                 Remove-Item -Path "$TargetPath" -Recurse -Force -ErrorAction SilentlyContinue
               }
+            } else {
+              takeown /f "$TargetPath" 2>$null | Out-Null
+              icacls "$TargetPath" /grant "*S-1-5-32-544:(F)" /q 2>$null | Out-Null
+              Remove-Item -Path "$TargetPath" -Force -ErrorAction SilentlyContinue
             }
           }
 
@@ -329,7 +370,7 @@ jobs:
           reg add "HKLM\OFFLINE_SOFT\Microsoft\Windows\CurrentVersion\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f | Out-Null
           reg add "HKLM\OFFLINE_SOFT\Policies\Microsoft\Windows\DataCollection" /v AllowTelemetry /t REG_DWORD /d 0 /f | Out-Null
 
-          # 禁用 24H2 自动 BitLocker 设备加密 + 禁用 7GB 保留存储
+          # 禁用 24H2/26H2 自动 BitLocker 设备加密 + 禁用 7GB 保留存储
           reg add "HKLM\OFFLINE_SYS\ControlSet001\Control\BitLocker" /v PreventDeviceEncryption /t REG_DWORD /d 1 /f | Out-Null
           reg add "HKLM\OFFLINE_SOFT\Microsoft\Windows\CurrentVersion\ReserveManager" /v ShippedWithReserves /t REG_DWORD /d 0 /f | Out-Null
 
@@ -403,36 +444,37 @@ jobs:
             $winsxs = "W:\Windows\WinSxS"
             $winsxsEdit = "W:\Windows\WinSxS_edit"
             if (Test-Path $winsxs) {
-              takeown /f "$winsxs" /r /d y | Out-Null
-              icacls "$winsxs" /grant "*S-1-5-32-544:(F)" /t /c /q | Out-Null
+              takeown /f "$winsxs" /r /d y 2>$null | Out-Null
+              icacls "$winsxs" /grant "*S-1-5-32-544:(F)" /t /c /q 2>$null | Out-Null
               Rename-Item -Path "$winsxs" -NewName "WinSxS_edit" -Force
-              New-Item -ItemType Directory -Force -Path "$winsxs" | Out-Null
-
-              $keepPatterns = @(
-                "Catalogs",
-                "FileMaps",
-                "Fusion",
-                "Manifests",
-                "arm64_microsoft-windows-servicingstack_*",
-                "arm64_microsoft.windows.common-controls_*",
-                "arm64_microsoft.windows.gdiplus_*",
-                "arm64_microsoft.windows.c..-controls.resources_*",
-                "arm64_microsoft.windows.isolationautomation_*",
-                "arm64_microsoft.vc*",
-                "amd64_microsoft.windows.common-controls_*",
-                "amd64_microsoft.windows.gdiplus_*",
-                "amd64_microsoft.vc*",
-                "x86_microsoft.windows.common-controls_*",
-                "x86_microsoft.windows.gdiplus_*",
-                "x86_microsoft.vc*"
-              )
-              foreach ($pat in $keepPatterns) {
-                Get-ChildItem -Path "$winsxsEdit" -Filter $pat -ErrorAction SilentlyContinue | ForEach-Object {
-                  Move-Item -Path $_.FullName -Destination "$winsxs" -Force -ErrorAction SilentlyContinue
+              if (Test-Path $winsxsEdit) {
+                New-Item -ItemType Directory -Force -Path "$winsxs" | Out-Null
+                $keepPatterns = @(
+                  "Catalogs",
+                  "FileMaps",
+                  "Fusion",
+                  "Manifests",
+                  "arm64_microsoft-windows-servicingstack_*",
+                  "arm64_microsoft.windows.common-controls_*",
+                  "arm64_microsoft.windows.gdiplus_*",
+                  "arm64_microsoft.windows.c..-controls.resources_*",
+                  "arm64_microsoft.windows.isolationautomation_*",
+                  "arm64_microsoft.vc*",
+                  "amd64_microsoft.windows.common-controls_*",
+                  "amd64_microsoft.windows.gdiplus_*",
+                  "amd64_microsoft.vc*",
+                  "x86_microsoft.windows.common-controls_*",
+                  "x86_microsoft.windows.gdiplus_*",
+                  "x86_microsoft.vc*"
+                )
+                foreach ($pat in $keepPatterns) {
+                  Get-ChildItem -Path "$winsxsEdit" -Filter $pat -ErrorAction SilentlyContinue | ForEach-Object {
+                    Move-Item -Path $_.FullName -Destination "$winsxs" -Force -ErrorAction SilentlyContinue
+                  }
                 }
+                cmd /c rd /s /q "$winsxsEdit" 2>$null
+                Remove-Item -Path "$winsxsEdit" -Recurse -Force -ErrorAction SilentlyContinue
               }
-              cmd /c rd /s /q "$winsxsEdit" 2>$null
-              Remove-Item -Path "$winsxsEdit" -Recurse -Force -ErrorAction SilentlyContinue
             }
           }
 
@@ -497,8 +539,12 @@ jobs:
           ENABLE_DEBUG_BCD: ${{ inputs.enable_debug_bcd }}
         run: |
           Write-Host "Generating ARM64 UEFI boot files on S:\..."
-          bcdboot W:\Windows /s S: /f UEFI /v
-          if ($LASTEXITCODE -ne 0) { throw "bcdboot failed with exit code $LASTEXITCODE" }
+          bcdboot W:\Windows /s S: /f UEFI /d /v
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "bcdboot /d returned $LASTEXITCODE; retrying without /d..."
+            bcdboot W:\Windows /s S: /f UEFI /v
+            if ($LASTEXITCODE -ne 0) { throw "bcdboot failed with exit code $LASTEXITCODE" }
+          }
 
           $efiBoot = "S:\EFI\Boot\bootaa64.efi"
           $bcdPath = "S:\EFI\Microsoft\Boot\BCD"
@@ -522,6 +568,7 @@ jobs:
         run: |
           # TRIM 回收已删文件占用的 VHDX 块，大幅缩小输出镜像体积
           Optimize-Volume -DriveLetter W -ReTrim -Verbose -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 2
 
           $dpDetach = @"
           select vdisk file="C:\work\win11-arm64.vhdx"
@@ -581,6 +628,7 @@ jobs:
           Set-Content -Path "$cfgDir\rclone.conf" -Value $env:RCLONE_CONFIG_CONTENT -Encoding UTF8
 
           rclone copy "C:\work\out" "$env:GDRIVE_DEST" --progress --stats-one-line
+          if ($LASTEXITCODE -ne 0) { throw "rclone copy failed." }
 
       - name: 8b. 上传到 GitHub Release（单文件超 1.9 GB 自动按 1.8 GB 无损分卷）
         if: ${{ inputs.upload_target == 'release' || inputs.upload_target == 'both' }}
@@ -596,6 +644,7 @@ jobs:
             if ($file.Length -gt 1900MB) {
               Write-Host "$($file.Name) exceeds 1.9 GB; splitting into 1800 MB lossless volumes..."
               7z a -mx0 -v1800m "$($file.FullName).7z" "$($file.FullName)"
+              if ($LASTEXITCODE -ne 0) { throw "7z split failed for $($file.Name)." }
               $parts = @(Get-ChildItem -Path "$($file.FullName).7z.*" | Select-Object -ExpandProperty FullName)
               $uploadList += $parts
             } else {
@@ -604,3 +653,4 @@ jobs:
           }
 
           gh release create "$tag" @uploadList --repo "$env:GH_REPO" --title "$tag" --notes "Pre-applied slim Windows 11 ARM64 VM disk (GZVM ready, CompactOS, mode: ${{ inputs.strip_mode }}, format: ${{ inputs.output_format }})."
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed." }
