@@ -106,8 +106,21 @@ try {
 Write-Host ("Appx removed: {0} | Remaining ({1}): {2}" -f $removedAppx, $remainingAppx.Count, ($remainingAppx -join ", "))
 Write-Host ("After Appx cleanup {0} used = {1:N2} GB" -f $winRoot, (Get-DriveUsedGB $winDrive))
 
-# Do not queue CBS feature removals or prune component files before first boot.
-# A single NTFS link does not imply that a servicing payload is unused.
+. "$PSScriptRoot\slim.ps1"
+if ($stripMode -eq 'ultra-core') {
+  Remove-SlimCapabilities $winRoot
+  Write-Host ("After DISM: {0:N2} GiB used" -f (Get-DriveUsedGB $winDrive))
+}
+
+. "$PSScriptRoot\browser.ps1"
+$browserLink = Add-OfflineBrowser -Root $winRoot -Locale $locale
+Set-GithubEnv "WIN_BROWSER" ([IO.Path]::GetFileNameWithoutExtension($browserLink))
+if ($stripMode -eq 'ultra-core') {
+  Compress-BrowserPayload $winRoot
+  Write-Host ("After browser LZX: {0:N2} GiB used" -f (Get-DriveUsedGB $winDrive))
+}
+
+Assert-ServicingReady $winRoot
 Write-Host "Checking the offline component store..."
 $health = Repair-WindowsImage -Path $winRoot -ScanHealth -ErrorAction Stop
 if ($health.ImageHealthState -ne 'Healthy') {
@@ -123,17 +136,6 @@ $mof = @(Get-ChildItem -LiteralPath $store -Directory -Filter 'arm64_microsoft-w
 if (!$mof.Count) { throw 'Missing ARM64 mofinstall.dll in WinSxS (CBS 0x8007007e)' }
 foreach ($dll in $mof) { Write-Host "CBS MOF installer: $($dll.FullName)" }
 
-$pending = @(Get-WindowsPackage -Path $winRoot -ErrorAction Stop |
-  Where-Object { $_.PackageState -in @('InstallPending', 'UninstallPending') })
-if ($pending.Count -gt 0) {
-  foreach ($package in $pending) {
-    Write-Warning "$($package.PackageState) $($package.PackageName)"
-  }
-}
-
-. "$PSScriptRoot\browser.ps1"
-$browserLink = Add-OfflineBrowser -Root $winRoot -Locale $locale
-Set-GithubEnv "WIN_BROWSER" ([IO.Path]::GetFileNameWithoutExtension($browserLink))
 $pins = @(
   @{ desktopAppLink = $browserLink }
   @{ desktopAppId = 'Microsoft.Windows.Explorer' }
@@ -170,11 +172,15 @@ try {
     [Microsoft.Win32.Registry]::SetValue("$base\Edge", 'StartupBoostEnabled', 0, 'DWord')
     [Microsoft.Win32.Registry]::SetValue("$base\Edge", 'BackgroundModeEnabled', 0, 'DWord')
     [Microsoft.Win32.Registry]::SetValue("$base\Edge", 'SleepingTabsEnabled', 1, 'DWord')
+    [Microsoft.Win32.Registry]::SetValue("$base\Edge", 'SleepingTabsTimeout', 300, 'DWord')
+    [Microsoft.Win32.Registry]::SetValue("$base\Edge", 'NewTabPageContentEnabled', 0, 'DWord')
   }
 
   # Power, memory, OOBE, telemetry and BitLocker
   & reg.exe add "HKLM\OFFLINE_SYS\ControlSet001\Control\Power" /v HibernateEnabled /t REG_DWORD /d 0 /f | Out-Null
-  & reg.exe add "HKLM\OFFLINE_SYS\ControlSet001\Control\Session Manager\Memory Management" /v PagingFiles /t REG_MULTI_SZ /d "C:\pagefile.sys 1024 2048" /f | Out-Null
+  $initialMB = if ($stripMode -eq 'ultra-core') { 512 } else { 1024 }
+  & reg.exe add "HKLM\OFFLINE_SYS\ControlSet001\Control\Session Manager\Memory Management" /v PagingFiles /t REG_MULTI_SZ /d "C:\pagefile.sys $initialMB 2048" /f | Out-Null
+  if ($LASTEXITCODE) { throw 'Failed to configure the page file' }
   & reg.exe add "HKLM\OFFLINE_SYS\ControlSet001\Control\BitLocker" /v PreventDeviceEncryption /t REG_DWORD /d 1 /f | Out-Null
 
   & reg.exe add "HKLM\OFFLINE_SOFT\Microsoft\Windows\CurrentVersion\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f | Out-Null

@@ -19,7 +19,7 @@ on:
         default: "32"
         type: string
       strip_mode:
-        description: "预装应用精简程度，所有模式保留更新和恢复组件"
+        description: "ultra-core 额外移除可选功能并压缩浏览器文件，所有模式保留更新和恢复组件"
         required: false
         default: "ultra-core"
         type: choice
@@ -87,6 +87,10 @@ jobs:
     steps:
       - name: 0. 检出构建脚本
         uses: actions/checkout@v7
+
+      - name: 检查精简范围和组件维护状态判断
+        shell: pwsh
+        run: ./tests/slim.ps1
 
       - name: 0b. 解析上游 VirtIO 精确版本号（用于版本化缓存 Key）
         id: meta
