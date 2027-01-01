@@ -21,7 +21,7 @@ on:
       strip_mode:
         description: "预装应用精简程度，所有模式保留更新和恢复组件"
         required: false
-        default: "standard"
+        default: "ultra-core"
         type: choice
         options:
           - ultra-core
@@ -149,12 +149,13 @@ jobs:
       - name: 3. 下载/校验源镜像、创建 GPT VHDX 并 CompactOS 灌装
         shell: pwsh
         env:
-          ISO_URL: ${{ inputs.iso_url }}
           IMAGE_INDEX: ${{ inputs.image_index }}
           DISK_SIZE_GB: ${{ inputs.disk_size_gb }}
           CACHE_SOURCE_IMAGE: ${{ inputs.cache_source_image }}
           SOURCE_CACHE_HIT: ${{ steps.cache-source.outputs.cache-hit }}
-        run: ./scripts/02-apply-image.ps1
+        run: |
+          $env:ISO_URL = (Get-Content -Raw $env:GITHUB_EVENT_PATH | ConvertFrom-Json).inputs.iso_url
+          ./scripts/02-apply-image.ps1
 
       - name: 4. 离线注入 VirtIO ARM64 驱动并校验关键驱动
         if: ${{ inputs.inject_virtio }}

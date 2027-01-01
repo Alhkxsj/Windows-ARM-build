@@ -28,7 +28,7 @@ try {
   } else {
     $url = if ($env:ISO_URL) { $env:ISO_URL.Trim() } else { "" }
     if ([string]::IsNullOrWhiteSpace($url) -or $url -notmatch '^https?://') {
-      throw "Source cache missed and iso_url is empty or invalid ('$url'). Provide a valid Windows 11 ARM64 ISO URL."
+      throw "Source cache missed and iso_url is empty or invalid. Provide a valid Windows 11 ARM64 ISO URL."
     }
 
     Write-Host "Downloading official Windows 11 ARM64 ISO..."

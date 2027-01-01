@@ -91,6 +91,7 @@ try {
           Remove-AppxProvisionedPackage -Path "$winRoot" -PackageName $pkg.PackageName -ErrorAction Stop | Out-Null
           $removedAppx++
         } catch {
+          $remainingAppx += $pkg.DisplayName
           Write-Warning "  Failed to remove Appx $($pkg.PackageName): $_"
         }
         $matched = $true
@@ -120,6 +121,19 @@ if ($pending.Count -gt 0) {
   }
 }
 
+. "$PSScriptRoot\browser.ps1"
+$browserLink = Add-OfflineBrowser -Root $winRoot -Locale $locale
+$pins = @(
+  @{ desktopAppLink = $browserLink }
+  @{ desktopAppId = 'Microsoft.Windows.Explorer' }
+  @{ packagedAppId = 'windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel' }
+)
+foreach ($app in 'Microsoft.WindowsCalculator','Microsoft.WindowsNotepad') {
+  if ($app -in $remainingAppx) { $pins += @{ packagedAppId = "$($app)_8wekyb3d8bbwe!App" } }
+}
+$layout = @{ applyOnce = $true; pinnedList = $pins } | ConvertTo-Json -Compress -Depth 4
+Write-Host "Initial Start layout: $layout"
+
 Write-Host "Applying offline registry settings..."
 $sysLoaded = $false
 $softLoaded = $false
@@ -131,6 +145,19 @@ try {
   & reg.exe load HKLM\OFFLINE_SOFT "${winRoot}Windows\System32\config\SOFTWARE" | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "Failed to load OFFLINE_SOFT hive." }
   $softLoaded = $true
+
+  # The Windows 11 StartMenu.admx uses a DWORD switch and a separate JSON string.
+  $base = 'HKEY_LOCAL_MACHINE\OFFLINE_SOFT\Policies\Microsoft'
+  $start = "$base\Windows\Explorer"
+  [Microsoft.Win32.Registry]::SetValue($start, 'ConfigureStartPinsJSON', $layout, 'ExpandString')
+  [Microsoft.Win32.Registry]::SetValue($start, 'ConfigureStartPins', 1, 'DWord')
+  [Microsoft.Win32.Registry]::SetValue("$base\Dsh", 'AllowNewsAndInterests', 0, 'DWord')
+  if ($stripMode -eq 'ultra-core') {
+    [Microsoft.Win32.Registry]::SetValue("$base\Windows\AppPrivacy", 'LetAppsRunInBackground', 2, 'DWord')
+    [Microsoft.Win32.Registry]::SetValue("$base\Edge", 'StartupBoostEnabled', 0, 'DWord')
+    [Microsoft.Win32.Registry]::SetValue("$base\Edge", 'BackgroundModeEnabled', 0, 'DWord')
+    [Microsoft.Win32.Registry]::SetValue("$base\Edge", 'SleepingTabsEnabled', 1, 'DWord')
+  }
 
   # Power, memory, OOBE, telemetry and BitLocker
   & reg.exe add "HKLM\OFFLINE_SYS\ControlSet001\Control\Power" /v HibernateEnabled /t REG_DWORD /d 0 /f | Out-Null
