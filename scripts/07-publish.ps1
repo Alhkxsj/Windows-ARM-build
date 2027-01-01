@@ -56,7 +56,7 @@ if ($uploadTarget -eq "release" -or $uploadTarget -eq "both") {
   }
 
   $notesLines = @(
-    "Pre-applied slim Windows 11 ARM64 VM disk (GZVM Ready, CompactOS WOF LZX).",
+    "Pre-applied slim Windows 11 ARM64 VM disk (GZVM, CompactOS).",
     "",
     "| Metric | Value |",
     "| :--- | :--- |",
@@ -65,7 +65,7 @@ if ($uploadTarget -eq "release" -or $uploadTarget -eq "both") {
     "| Output Format | ``$($env:OUTPUT_FORMAT)`` |",
     "| Virtual Disk Capacity | $($env:DISK_SIZE_GB) GB (GPT UEFI) |",
     "| Post-Apply NTFS Used | $($env:USED_GB_AFTER_APPLY) GB |",
-    "| Final NTFS Used (LZX) | $($env:USED_GB_FINAL) GB |",
+    "| Final NTFS Used | $($env:USED_GB_FINAL) GB |",
     "| Compacted VHDX | $($env:COMPACTED_VHDX_GB) GB |"
   )
   if ($env:OUT_QCOW2_GB)  { $notesLines += "| Output QCOW2 | **$($env:OUT_QCOW2_GB) GB** |" }

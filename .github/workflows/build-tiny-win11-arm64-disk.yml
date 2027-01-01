@@ -19,9 +19,9 @@ on:
         default: "32"
         type: string
       strip_mode:
-        description: "精简模式：standard（保更新/WinRE）、core（去 WinRE/Edge/Defender/禁更新）、ultra-core（极限精简+硬链安全裁剪 WinSxS）"
+        description: "预装应用精简程度，所有模式保留更新和恢复组件"
         required: false
-        default: "ultra-core"
+        default: "standard"
         type: choice
         options:
           - ultra-core
@@ -163,7 +163,7 @@ jobs:
           VIRTIO_ISO_URL: ${{ steps.meta.outputs.virtio_url }}
         run: ./scripts/03-inject-virtio.ps1
 
-      - name: 5. 深度精简（Appx/FoD/Feature/注册表/安全 WinSxS）+ WOF LZX 压缩 + Unattend
+      - name: 5. 精简预装应用、检查组件存储并配置首次启动
         shell: pwsh
         env:
           STRIP_MODE: ${{ inputs.strip_mode }}
@@ -174,7 +174,6 @@ jobs:
         shell: pwsh
         env:
           ENABLE_DEBUG_BCD: ${{ inputs.enable_debug_bcd }}
-          STRIP_MODE: ${{ inputs.strip_mode }}
         run: ./scripts/05-setup-boot.ps1
 
       - name: 7. 整理碎片、清零幽灵扇区、扩容并转换校验目标镜像

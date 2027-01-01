@@ -6,7 +6,6 @@ $efiDrive       = $env:EFI_DRIVE
 $winDrive       = $env:WIN_DRIVE
 $locale         = if ($env:WIN_LOCALE) { $env:WIN_LOCALE } else { "en-US" }
 $enableDebugBcd = ($env:ENABLE_DEBUG_BCD -eq "true")
-$stripMode      = $env:STRIP_MODE
 
 # FIX for Windows Server 2025 bcdboot 26100 bug:
 # Pre-create S:\EFI\Boot and S:\EFI\Microsoft\Boot so BFSVC's EFI_EX copy
@@ -42,16 +41,7 @@ $h1 = (Get-FileHash -LiteralPath $efiBoot -Algorithm SHA256).Hash
 $h2 = (Get-FileHash -LiteralPath $msBoot  -Algorithm SHA256).Hash
 Write-Host ("Verified bootaa64.efi ({0}) and bootmgfw.efi ({1}) [match={2}]" -f $h1.Substring(0,12), $h2.Substring(0,12), ($h1 -eq $h2))
 
-# Configure BCD for GZVM & headless recovery safety
-& bcdedit.exe /store "$bcdPath" /set "{default}" bootstatuspolicy IgnoreAllFailures
-if ($LASTEXITCODE -ne 0) { throw "Failed to set bootstatuspolicy IgnoreAllFailures." }
-
-if ($stripMode -ne "standard") {
-  Write-Host "Disabling WinRE recovery boot entry in BCD (Winre.wim removed in $stripMode mode)..."
-  & bcdedit.exe /store "$bcdPath" /set "{default}" recoveryenabled No
-  if ($LASTEXITCODE -ne 0) { throw "Failed to set recoveryenabled No." }
-}
-
+# Keep Windows boot failure and recovery defaults.
 if ($enableDebugBcd) {
   Write-Host "Enabling /debug on in target disk BCD (required for GZVM Plan 1 dynamic SGI trampoline)..."
   & bcdedit.exe /store "$bcdPath" /set "{default}" debug on

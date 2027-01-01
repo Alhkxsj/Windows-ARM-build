@@ -37,35 +37,6 @@ function Get-DriveUsedGB {
   return [Math]::Round($d.Used / 1GB, 2)
 }
 
-function Force-RemoveTree {
-  param([string]$TargetPath)
-  if (-not (Test-Path -LiteralPath $TargetPath)) { return }
-  $item = Get-Item -LiteralPath $TargetPath -Force -ErrorAction SilentlyContinue
-  if (-not $item) { return }
-  if ($item.PSIsContainer) {
-    & takeown.exe /f "$TargetPath" /r /d y 2>$null | Out-Null
-    & icacls.exe "$TargetPath" /grant "*S-1-5-32-544:(F)" /t /c /q 2>$null | Out-Null
-    & cmd.exe /c rd /s /q "$TargetPath" 2>$null
-    if (Test-Path -LiteralPath $TargetPath) {
-      Remove-Item -LiteralPath $TargetPath -Recurse -Force -ErrorAction SilentlyContinue
-    }
-  } else {
-    & takeown.exe /f "$TargetPath" 2>$null | Out-Null
-    & icacls.exe "$TargetPath" /grant "*S-1-5-32-544:(F)" /q 2>$null | Out-Null
-    Remove-Item -LiteralPath $TargetPath -Force -ErrorAction SilentlyContinue
-  }
-}
-
-function Clear-DirectoryContents {
-  param([string]$DirPath)
-  if (-not (Test-Path -LiteralPath $DirPath -PathType Container)) { return }
-  & takeown.exe /f "$DirPath" 2>$null | Out-Null
-  & icacls.exe "$DirPath" /grant "*S-1-5-32-544:(F)" /q 2>$null | Out-Null
-  Get-ChildItem -LiteralPath $DirPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
-    Force-RemoveTree $_.FullName
-  }
-}
-
 function Ensure-Win32DiskHelpers {
   if ('Win32DiskHelper' -as [type]) { return }
   Add-Type -TypeDefinition @"
@@ -79,43 +50,6 @@ public static class Win32DiskHelper
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern uint GetCompressedFileSizeW(string lpFileName, out uint lpFileSizeHigh);
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern IntPtr CreateFileW(
-        string lpFileName, uint dwDesiredAccess, uint dwShareMode,
-        IntPtr lpSecurityAttributes, uint dwCreationDisposition,
-        uint dwFlagsAndAttributes, IntPtr hTemplateFile);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetFileInformationByHandle(
-        IntPtr hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr hObject);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FILETIME { public uint dwLowDateTime; public uint dwHighDateTime; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BY_HANDLE_FILE_INFORMATION
-    {
-        public uint FileAttributes;
-        public FILETIME CreationTime;
-        public FILETIME LastAccessTime;
-        public FILETIME LastWriteTime;
-        public uint VolumeSerialNumber;
-        public uint FileSizeHigh;
-        public uint FileSizeLow;
-        public uint NumberOfLinks;
-        public uint FileIndexHigh;
-        public uint FileIndexLow;
-    }
-
-    private const uint FILE_SHARE_READ = 1;
-    private const uint FILE_SHARE_WRITE = 2;
-    private const uint FILE_SHARE_DELETE = 4;
-    private const uint OPEN_EXISTING = 3;
-    private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
-
     public static long GetCompressedSize(string path)
     {
         string extPath = path.StartsWith(@"\\?\") ? path : @"\\?\" + path;
@@ -126,25 +60,6 @@ public static class Win32DiskHelper
             try { return new FileInfo(extPath).Length; } catch { return 0; }
         }
         return ((long)high << 32) | low;
-    }
-
-    public static uint GetHardLinkCount(string path)
-    {
-        string extPath = path.StartsWith(@"\\?\") ? path : @"\\?\" + path;
-        IntPtr h = CreateFileW(extPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
-        if (h == IntPtr.Zero || h == new IntPtr(-1)) return 0;
-        try
-        {
-            BY_HANDLE_FILE_INFORMATION info;
-            if (GetFileInformationByHandle(h, out info))
-                return info.NumberOfLinks;
-            return 0;
-        }
-        finally
-        {
-            CloseHandle(h);
-        }
     }
 
     public sealed class DirStat
