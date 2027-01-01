@@ -61,6 +61,7 @@ if ($uploadTarget -eq "release" -or $uploadTarget -eq "both") {
     "| Metric | Value |",
     "| :--- | :--- |",
     "| Edition | $($env:WIN_EDITION_NAME) ($($env:WIN_OS_VERSION), $($env:WIN_LOCALE)) |",
+    "| Browser | $($env:WIN_BROWSER) |",
     "| Strip Mode | ``$($env:STRIP_MODE)`` |",
     "| Output Format | ``$($env:OUTPUT_FORMAT)`` |",
     "| Virtual Disk Capacity | $($env:DISK_SIZE_GB) GB (GPT UEFI) |",

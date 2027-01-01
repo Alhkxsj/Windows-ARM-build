@@ -113,6 +113,16 @@ $health = Repair-WindowsImage -Path $winRoot -ScanHealth -ErrorAction Stop
 if ($health.ImageHealthState -ne 'Healthy') {
   throw "Component store state: $($health.ImageHealthState). Check DISM and CBS logs."
 }
+# CBS loads the MOF advanced installer during pending transactions at boot.
+# The component-specific directory is abbreviated in WinSxS on ARM64.
+$store = Join-Path $winRoot 'Windows\WinSxS'
+$mof = @(Get-ChildItem -LiteralPath $store -Directory -Filter 'arm64_microsoft-windows-*' |
+  Where-Object { $_.Name -match 'servicingstack_|mof-onecoreadmin_' } |
+  ForEach-Object { Get-Item -LiteralPath (Join-Path $_.FullName 'mofinstall.dll') -ErrorAction SilentlyContinue } |
+  Where-Object { $_.Length -gt 0 })
+if (!$mof.Count) { throw 'Missing ARM64 mofinstall.dll in WinSxS (CBS 0x8007007e)' }
+foreach ($dll in $mof) { Write-Host "CBS MOF installer: $($dll.FullName)" }
+
 $pending = @(Get-WindowsPackage -Path $winRoot -ErrorAction Stop |
   Where-Object { $_.PackageState -in @('InstallPending', 'UninstallPending') })
 if ($pending.Count -gt 0) {
@@ -123,6 +133,7 @@ if ($pending.Count -gt 0) {
 
 . "$PSScriptRoot\browser.ps1"
 $browserLink = Add-OfflineBrowser -Root $winRoot -Locale $locale
+Set-GithubEnv "WIN_BROWSER" ([IO.Path]::GetFileNameWithoutExtension($browserLink))
 $pins = @(
   @{ desktopAppLink = $browserLink }
   @{ desktopAppId = 'Microsoft.Windows.Explorer' }
@@ -154,6 +165,8 @@ try {
   [Microsoft.Win32.Registry]::SetValue("$base\Dsh", 'AllowNewsAndInterests', 0, 'DWord')
   if ($stripMode -eq 'ultra-core') {
     [Microsoft.Win32.Registry]::SetValue("$base\Windows\AppPrivacy", 'LetAppsRunInBackground', 2, 'DWord')
+    [Microsoft.Win32.Registry]::SetValue("$base\OneDrive", 'PreventNetworkTrafficPreUserSignIn', 1, 'DWord')
+    [Microsoft.Win32.Registry]::SetValue("$base\Windows\Windows Search", 'EnableDynamicContentInWSB', 0, 'DWord')
     [Microsoft.Win32.Registry]::SetValue("$base\Edge", 'StartupBoostEnabled', 0, 'DWord')
     [Microsoft.Win32.Registry]::SetValue("$base\Edge", 'BackgroundModeEnabled', 0, 'DWord')
     [Microsoft.Win32.Registry]::SetValue("$base\Edge", 'SleepingTabsEnabled', 1, 'DWord')
